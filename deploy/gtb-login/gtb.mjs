@@ -5,9 +5,12 @@
 import { createPrivateKey, randomBytes, sign } from 'node:crypto';
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const STATES = new Set(['OPEN', 'SCANNED', 'APPROVED', 'DECLINED', 'EXPIRED', 'CANCELLED']);
+const STATES = new Set(['OPEN', 'SCANNED', 'RETURN', 'APPROVED', 'DECLINED', 'EXPIRED', 'CANCELLED']);
 /** What the seal register asks a new key to sign. */
 const KEY_CHALLENGE = /^gtb-siegel-shop-key-v1:GS(?:-[0-9A-HJKMNP-TV-Z]{5}){4}:[A-Za-z0-9_-]{16,64}$/;
+
+/** Opens the GTB app on the same phone. */
+const APP_LINK = /^gtb-lab:\/\/open\?code=[A-Za-z0-9%-]{1,200}$/;
 
 export const SEAL_ID = /^GS(-[0-9A-HJKMNP-TV-Z]{5}){4}$/;
 export const isUuid = (value) => typeof value === 'string' && UUID.test(value);
@@ -35,17 +38,35 @@ export class Gtb {
     this.fetch = request;
   }
 
-  /** @returns {Promise<{ request: string, qrPng: string }>} */
-  async open() {
-    const { request, qrPng } = await this.#call('open', { purpose: 'OWNER', person: true });
+  /**
+   * @param {string} back Path of the page to which the app returns on the same phone
+   * @returns {Promise<{ request: string, qrPng: string, appLink?: string }>} an older GTB gives no link
+   */
+  async open(back) {
+    const { request, qrPng, appLink } = await this.#call('open', { purpose: 'OWNER', person: true, back });
     if (!isUuid(request) || typeof qrPng !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(qrPng)) throw new Error('unexpected answer');
-    return { request, qrPng };
+    return { request, qrPng, ...(typeof appLink === 'string' && APP_LINK.test(appLink) && { appLink }) };
   }
 
   async status(request) {
     const { state } = await this.#call('status', { request });
     if (!STATES.has(state)) throw new Error('unexpected answer');
     return state;
+  }
+
+  /**
+   * Hands over the one-time code that the app gave to the browser. GTB relies on this site to have checked
+   * that it is the browser which began.
+   * @returns {Promise<boolean>} false for a wrong, late or used code
+   */
+  async takeReturn(request, code) {
+    try {
+      await this.#call('return', { request, code });
+      return true;
+    } catch (error) {
+      if (error.status === 409) return false;
+      throw error;
+    }
   }
 
   /** The UUID of the person who approved. An older GTB answers without one, and then nobody gets in. */
@@ -72,7 +93,7 @@ export class Gtb {
       signal: AbortSignal.timeout(15_000),
     });
     // GTB names no reason for 403: unknown or suspended seal, wrong key or a wrong clock.
-    if (!response.ok) throw new Error(`${operation} answered ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`${operation} answered ${response.status}`), { status: response.status });
     return response.json();
   }
 }

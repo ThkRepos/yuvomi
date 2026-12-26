@@ -11,6 +11,7 @@ p { margin: 0 0 16px; color: var(--muted); overflow-wrap: anywhere }
 #qr { display: block; width: 256px; max-width: 100%; aspect-ratio: 1; margin: 0 auto 16px; background: #fff; border-radius: 12px; image-rendering: pixelated }
 #uuid { display: block; margin: 0 0 16px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; font: 0.95rem/1.4 ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; color: var(--text) }
 button { min-height: 44px; padding: 0 20px; border: 0; border-radius: 10px; background: var(--accent); color: var(--on); font: inherit; font-weight: 600; cursor: pointer }
+a.button { margin: 0 0 16px; padding: 10px 20px; border-radius: 10px; background: var(--accent); color: var(--on); font-weight: 600; text-decoration: none }
 button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
 a { display: inline-block; margin-top: 16px; padding: 10px; color: var(--accent) }
 small { color: var(--muted) }
@@ -33,11 +34,14 @@ button.quiet { background: transparent; color: var(--accent); border: 1px solid 
 /** Shows the QR code and asks until GTB, and where needed a main user, has answered. */
 const SCAN = `
 const $ = (id) => document.getElementById(id);
-const base = location.pathname.replace(/\\/(authorize|admin)$/, '/');
+const base = location.pathname.replace(/\\/(authorize|return|admin)$/, '/');
 const shortCode = (uuid) => uuid.slice(0, 4).toUpperCase() + ' ' + uuid.slice(4, 8).toUpperCase();
 const texts = {
   OPEN: 'Öffne die GTB-App, wähle „Web-Anmeldung“ und scanne den Code.',
+  APP: 'Bestätige die Anmeldung in der GTB-App.',
   SCANNED: 'Bestätige die Anmeldung jetzt auf dem Handy. Prüfe vorher, ob dort ' + location.hostname + ' steht.',
+  RETURN: 'Bestätigt. Weiter geht es in dem Tab, den die App geöffnet hat.',
+  CHECKING: 'Die Bestätigung wird geprüft.',
   APPROVED: 'Bestätigt. Du wirst angemeldet.',
   ADMIN: 'Bestätigt.',
   DECLINED: 'Die Anmeldung wurde auf dem Handy abgelehnt.',
@@ -59,16 +63,25 @@ const post = async (step, value) => {
   return answer.json();
 };
 let failures = 0;
-function show({ state, qrPng, person }) {
+// Whether this page has opened the app, which then opens a second tab.
+let linked = false;
+// The app opens this page with a one-time code, or without one after a refusal. The code must not stay in the history.
+const arrived = /^#gtb-(?:back|return=([A-Za-z0-9_-]{43}))$/.exec(location.hash);
+if (arrived) history.replaceState(null, '', location.pathname);
+function show({ state, qrPng, appLink, person }) {
   $('text').textContent = texts[state];
   if (qrPng) $('qr').src = 'data:image/png;base64,' + qrPng;
   $('qr').hidden = state !== 'OPEN';
+  // Only Android has the app.
+  if (appLink && /Android/i.test(navigator.userAgent)) { $('open').href = appLink; $('app').hidden = false; $('text').textContent = texts.APP; }
+  if (state !== 'OPEN') $('app').hidden = true;
   $('code').textContent = state === 'WAITING' ? shortCode(person) : '';
   $('code').hidden = state !== 'WAITING';
-  $('again').hidden = ['OPEN', 'SCANNED', 'APPROVED', 'ADMIN', 'WAITING', 'BLOCKED', 'GONE'].includes(state);
+  $('again').hidden = ['OPEN', 'SCANNED', 'APPROVED', 'ADMIN', 'WAITING', 'BLOCKED', 'GONE', 'CHECKING'].includes(state);
 }
 async function start() {
   failures = 0;
+  linked = false;
   $('again').hidden = true;
   try { await prepare(); show(await post('qr')); } catch { return show({ state: 'FAILED' }); }
   if (!$('qr').hidden) setTimeout(poll, 1500);
@@ -79,18 +92,28 @@ async function poll() {
     if (++failures > 5) return show({ state: 'FAILED' });
     return setTimeout(poll, 2000);
   }
-  show(answer);
+  follow(linked && answer.state === 'GONE' ? { state: 'RETURN' } : answer);
+}
+async function comeBack() {
+  show({ state: 'CHECKING' });
+  if (!arrived?.[1]) return poll();
+  try { follow(await post('return', { code: arrived[1] })); } catch { show({ state: 'FAILED' }); }
+}
+function follow(answer) {
+  // An unchanged code keeps the text that belongs to it.
+  if (answer.state !== 'OPEN') show(answer);
   if (answer.state === 'APPROVED' || answer.state === 'ADMIN') return done(answer);
   if (answer.state === 'OPEN' || answer.state === 'SCANNED') setTimeout(poll, 1500);
   if (answer.state === 'WAITING') setTimeout(poll, 3000);
 }
 $('again').addEventListener('click', start);
+$('open').addEventListener('click', () => { linked = true; });
 `;
 
 const SIGN_IN = `${SCAN}
 const prepare = async () => {};
 const done = ({ location: target }) => location.replace(target);
-start();
+if (location.pathname === base + 'return') comeBack(); else start();
 `;
 
 const ADMIN = `${SCAN}
@@ -171,7 +194,7 @@ async function load(always) {
   timer = setTimeout(load, 5000);
 }
 $('out').addEventListener('click', async () => { clearTimeout(timer); await post('admin/logout').catch(() => {}); location.assign('/'); });
-load();
+if (arrived) { $('scan').hidden = false; comeBack(); } else load();
 `;
 
 const frame = (nonce, title, main, script) => `<!doctype html>
@@ -190,6 +213,7 @@ ${main}
 `;
 
 const scan = `<p id="text" role="status">Code wird geladen.</p>
+<div id="app" hidden><a id="open" class="button">GTB-App auf diesem Handy öffnen</a><p>Oder mit einem anderen Handy scannen:</p></div>
 <img id="qr" alt="QR-Code für die GTB-App" hidden>
 <strong id="code" hidden></strong>
 <button id="again" type="button" hidden>Neuen Code anzeigen</button>

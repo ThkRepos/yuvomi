@@ -68,7 +68,7 @@ Alles steht in `people/people.json`, das gehört in die Sicherung. Die Wartelist
 
 ## Grenzen
 
-- Das Handy mit der GTB-App kann seinen eigenen Bildschirm nicht scannen. Yuvomi lässt sich auf genau diesem Handy deshalb nicht öffnen, bis die GTB-App Links annimmt.
+- Auf dem Android-Handy mit der GTB-App erscheint statt des Scannens der Knopf **GTB-App auf diesem Handy öffnen**. Dafür müssen GTB und die App den Rückweg kennen (`back` in `demo-shop/SCHNITTSTELLE.md`), sonst fehlt der Knopf. Die App kehrt in den Standardbrowser zurück, die Anmeldung muss also dort begonnen haben.
 - Ohne GTB kommt niemand neu hinein. Im Notfall in `compose.yaml` `AUTH_ALLOW_PASSWORD_LOGIN` auf `"true"` setzen und neu starten, dann gilt das Passwort aus Schritt 4 wieder.
 - Ein QR-Code lässt sich weiterleiten. Vor dem Bestätigen die Adresse auf dem Handy prüfen.
 - Je Minute gibt es höchstens 40 QR-Codes für alle zusammen. Wer die Seite dauernd aufruft, kann andere kurz aufhalten.
