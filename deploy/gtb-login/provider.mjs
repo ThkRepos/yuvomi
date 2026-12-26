@@ -1,0 +1,233 @@
+/**
+ * A minimal OpenID Connect provider for exactly one client, Yuvomi. It has no accounts and no passwords:
+ * GTB names the person, the persons file decides who is let in.
+ *
+ * Only the authorization code flow with PKCE (S256) exists. All state lives in memory for a few minutes,
+ * so a restart only interrupts sign-ins that are running at that moment.
+ */
+import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { signJws } from './gtb.mjs';
+import { page } from './page.mjs';
+
+const LOGIN_SECONDS = 600;
+const CODE_SECONDS = 60;
+const TOKEN_SECONDS = 300;
+const MAX_LOGINS = 1000;
+/** GTB allows 64 open requests per seal, and each lives for a minute. */
+const QR_PER_MINUTE = 40;
+const BODY_LIMIT = 8192;
+const COOKIE = '__Secure-gtb-login';
+
+const random = () => randomBytes(32).toString('base64url');
+const sha256 = (value) => createHash('sha256').update(value).digest();
+const same = (a, b) => timingSafeEqual(sha256(String(a)), sha256(String(b)));
+
+/** Entries that end by themselves. The oldest gives way when the limit is reached. */
+class Expiring extends Map {
+  constructor(seconds) {
+    super();
+    this.milliseconds = seconds * 1000;
+  }
+
+  add(key, value) {
+    const now = Date.now();
+    for (const [old, entry] of this) {
+      if (entry.until > now && this.size < MAX_LOGINS) break;
+      this.delete(old);
+    }
+    this.set(key, { value, until: now + this.milliseconds });
+  }
+
+  find(key) {
+    const entry = this.get(key);
+    return entry && entry.until > Date.now() ? entry.value : undefined;
+  }
+
+  take(key) {
+    const value = this.find(key);
+    this.delete(key);
+    return value;
+  }
+}
+
+/**
+ * @param {{ issuer: string, clientId: string, clientSecret: string, redirectUri: string,
+ *   gtb: import('./gtb.mjs').Gtb, person: (uuid: string) => Promise<string|null>, log?: Console }} options
+ */
+export function createProvider({ issuer, clientId, clientSecret, redirectUri, gtb, person, log = console }) {
+  const base = new URL(issuer).pathname.replace(/\/$/, '');
+  const keys = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const kid = random().slice(0, 16);
+  const logins = new Expiring(LOGIN_SECONDS);
+  const codes = new Expiring(CODE_SECONDS);
+  const tokens = new Expiring(TOKEN_SECONDS);
+  let window = { minute: 0, count: 0 };
+
+  const discovery = {
+    issuer,
+    authorization_endpoint: `${issuer}/authorize`,
+    token_endpoint: `${issuer}/token`,
+    userinfo_endpoint: `${issuer}/userinfo`,
+    jwks_uri: `${issuer}/jwks`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code'],
+    subject_types_supported: ['public'],
+    id_token_signing_alg_values_supported: ['ES256'],
+    token_endpoint_auth_methods_supported: ['client_secret_basic'],
+    code_challenge_methods_supported: ['S256'],
+    scopes_supported: ['openid', 'profile'],
+    claims_supported: ['sub', 'name', 'preferred_username'],
+  };
+
+  function authorize(req, res, query) {
+    // Nothing is sent back to an address that is not the configured one.
+    if (query.get('client_id') !== clientId || query.get('redirect_uri') !== redirectUri) return text(res, 400, 'Unknown client');
+    const challenge = query.get('code_challenge') ?? '';
+    if (query.get('response_type') !== 'code' || query.get('code_challenge_method') !== 'S256'
+      || !/^[A-Za-z0-9_-]{43}$/.test(challenge) || !(query.get('scope') ?? '').split(' ').includes('openid')) {
+      return text(res, 400, 'Unsupported request');
+    }
+    const id = random();
+    logins.add(id, { challenge, state: query.get('state'), nonce: query.get('nonce'), request: null });
+    const nonce = random();
+    res.writeHead(200, {
+      ...HEADERS,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src data:; `
+        + "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      'Set-Cookie': `${COOKIE}=${id}; Path=${base || '/'}; Max-Age=${LOGIN_SECONDS}; HttpOnly; Secure; SameSite=Strict`,
+    });
+    res.end(page(nonce));
+  }
+
+  /** The QR code shows the request ID to everybody who sees the screen. Only the cookie of this browser leads to its result. */
+  const loginOf = (req) => {
+    const match = new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{43})(?:;|$)`).exec(req.headers.cookie ?? '');
+    const id = match?.[1];
+    return { id, login: id && logins.find(id) };
+  };
+
+  async function qr(req, res) {
+    const { login } = loginOf(req);
+    if (!login) return json(res, 410, {});
+    const minute = Math.floor(Date.now() / 60_000);
+    if (window.minute !== minute) window = { minute, count: 0 };
+    if (++window.count > QR_PER_MINUTE) return json(res, 429, {});
+    const previous = login.request;
+    login.request = null;
+    // Without an answer the old request runs out at GTB within minutes.
+    if (previous) await gtb.cancel(previous).catch(() => undefined);
+    const { request, qrPng } = await gtb.open();
+    login.request = request;
+    json(res, 200, { state: 'OPEN', qrPng });
+  }
+
+  async function state(req, res) {
+    const { id, login } = loginOf(req);
+    if (!login?.request) return json(res, 410, {});
+    const { request } = login;
+    const current = await gtb.status(request);
+    if (current !== 'APPROVED') return json(res, 200, { state: current });
+    const uuid = await gtb.person(request);
+    const name = await person(uuid);
+    if (login.request !== request) return json(res, 410, {});
+    if (name === null) {
+      login.request = null;
+      log.warn(`sign-in refused, person is not listed: ${uuid}`);
+      return json(res, 200, { state: 'UNKNOWN', person: uuid });
+    }
+    // One approval gives one code, even if the page asks twice at the same time.
+    if (!logins.take(id)) return json(res, 410, {});
+    const code = random();
+    codes.add(code, { uuid, challenge: login.challenge, nonce: login.nonce });
+    const target = new URL(redirectUri);
+    target.searchParams.set('code', code);
+    if (login.state !== null) target.searchParams.set('state', login.state);
+    json(res, 200, { state: 'APPROVED', location: target.href });
+  }
+
+  async function token(req, res) {
+    const [scheme, credentials = ''] = (req.headers.authorization ?? '').split(' ');
+    const [givenId, givenSecret, ...rest] = Buffer.from(credentials, 'base64').toString('utf8').split(':');
+    const decode = (value) => { try { return decodeURIComponent((value ?? '').replaceAll('+', ' ')); } catch { return ''; } };
+    const known = same(decode(givenId), clientId);
+    if (!same(decode(givenSecret), clientSecret) || !known || scheme.toLowerCase() !== 'basic' || rest.length) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="gtb-login"');
+      return json(res, 401, { error: 'invalid_client' });
+    }
+    const form = new URLSearchParams(await body(req));
+    if (form.get('grant_type') !== 'authorization_code') return json(res, 400, { error: 'unsupported_grant_type' });
+    const grant = codes.take(form.get('code') ?? '');
+    const verifier = form.get('code_verifier') ?? '';
+    if (!grant || form.get('redirect_uri') !== redirectUri || !same(sha256(verifier).toString('base64url'), grant.challenge)) {
+      return json(res, 400, { error: 'invalid_grant' });
+    }
+    const name = await person(grant.uuid);
+    if (name === null) return json(res, 400, { error: 'invalid_grant' });
+    const now = Math.floor(Date.now() / 1000);
+    const access = random();
+    tokens.add(access, { sub: grant.uuid, name, preferred_username: name });
+    log.info(`sign-in: ${grant.uuid}`);
+    json(res, 200, {
+      access_token: access, token_type: 'Bearer', expires_in: TOKEN_SECONDS, scope: 'openid profile',
+      id_token: signJws(keys.privateKey, { typ: 'JWT', kid }, {
+        iss: issuer, sub: grant.uuid, aud: clientId, iat: now, exp: now + TOKEN_SECONDS,
+        ...(grant.nonce === null ? {} : { nonce: grant.nonce }),
+      }),
+    });
+  }
+
+  function userinfo(req, res) {
+    const claims = tokens.find(/^Bearer ([A-Za-z0-9_-]{43})$/i.exec(req.headers.authorization ?? '')?.[1]);
+    if (claims) return json(res, 200, claims);
+    res.setHeader('WWW-Authenticate', 'Bearer error="invalid_token"');
+    json(res, 401, { error: 'invalid_token' });
+  }
+
+  const routes = {
+    'GET /.well-known/openid-configuration': (req, res) => json(res, 200, discovery),
+    'GET /jwks': (req, res) => json(res, 200, { keys: [{ ...keys.publicKey.export({ format: 'jwk' }), kid, alg: 'ES256', use: 'sig' }] }),
+    'GET /health': (req, res) => json(res, 200, { ok: true }),
+    'GET /authorize': authorize,
+    'POST /qr': qr,
+    'POST /state': state,
+    'POST /token': token,
+    'GET /userinfo': userinfo,
+  };
+
+  return createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const route = url.pathname.startsWith(`${base}/`) ? routes[`${req.method} ${url.pathname.slice(base.length)}`] : undefined;
+      if (!route) return text(res, 404, 'Not found');
+      await route(req, res, url.searchParams);
+    } catch (error) {
+      // Neither key, code nor cookie may reach the log.
+      log.error(`request failed: ${error instanceof Error ? error.message : 'unknown'}`);
+      if (res.headersSent) res.destroy();
+      else json(res, 503, { error: 'temporarily_unavailable' });
+    }
+  });
+}
+
+const HEADERS = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
+
+function json(res, status, value) {
+  res.writeHead(status, { ...HEADERS, 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(value));
+}
+
+function text(res, status, value) {
+  res.writeHead(status, { ...HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(value);
+}
+
+async function body(req) {
+  let value = '';
+  for await (const chunk of req) {
+    value += chunk;
+    if (value.length > BODY_LIMIT) throw new Error('body too large');
+  }
+  return value;
+}
