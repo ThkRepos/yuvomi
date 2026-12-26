@@ -25,12 +25,14 @@ let origin;
 let people;
 let requests;
 let answer;
+let appLink;
+const CODE = 'c'.repeat(43);
 
 /** Checks the signature like GTB does and answers from `requests`. */
 async function fakeGtb(url, { body }) {
   const [header, claims, signature] = body.split('.');
   const read = (part) => JSON.parse(Buffer.from(part, 'base64url'));
-  const { op, request, aud, iss, person, purpose } = read(claims);
+  const { op, request, aud, iss, person, purpose, back, code } = read(claims);
   assert.equal(url, `https://gtb.example.test/shop/v1/${op}`);
   assert.deepEqual(read(header), { alg: 'ES256', typ: 'gtb-shop+jws', kid: SEAL });
   assert.equal(aud, 'https://gtb.example.test');
@@ -41,10 +43,14 @@ async function fakeGtb(url, { body }) {
   if (op === 'open') {
     assert.deepEqual({ person, purpose }, { person: true, purpose: 'OWNER' });
     const id = crypto.randomUUID();
-    requests.set(id, { state: 'OPEN' });
-    return Response.json({ request: id, qrPng: 'iVBORw0KGgo=' });
+    requests.set(id, { state: 'OPEN', back });
+    return Response.json({ request: id, qrPng: 'iVBORw0KGgo=', appLink });
   }
   const entry = requests.get(request);
+  if (op === 'return') {
+    if (entry.state !== 'RETURN' || code !== CODE) return new Response('', { status: 409 });
+    entry.state = 'APPROVED';
+  }
   if (op === 'cancel') entry.state = 'CANCELLED';
   if (op === 'redeem') return entry.state === 'APPROVED' ? Response.json(entry.result) : new Response('', { status: 409 });
   return Response.json({ state: entry.state });
@@ -68,7 +74,7 @@ before(async () => {
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
 });
 after(() => { server.close(); server.closeAllConnections(); rmSync(directory, { recursive: true }); });
-beforeEach(() => { rmSync(file, { force: true }); people.appoint(ANNA, 'Anna'); requests = new Map(); answer = null; });
+beforeEach(() => { rmSync(file, { force: true }); people.appoint(ANNA, 'Anna'); requests = new Map(); answer = null; appLink = undefined; });
 
 const discover = (secret = SECRET) => oidc.discovery(new URL(`${origin}/gtb-login`), 'yuvomi', secret,
   oidc.ClientSecretBasic(secret), { execute: [oidc.allowInsecureRequests, oidc.enableNonRepudiationChecks] });
@@ -234,6 +240,45 @@ test('only the browser that started the sign-in gets the result', async () => {
   assert.equal((await login.post('state', {})).status, 410);
   const other = await begin(await discover());
   assert.equal((await other.post('state')).status, 410);
+});
+
+test('on the phone with the app the result needs the code and the browser that started', async () => {
+  appLink = 'gtb-lab://open?code=gtb-lab-owner%3Av1%3Ax';
+  const config = await discover();
+  const login = await begin(config);
+  assert.equal((await (await login.post('qr')).json()).appLink, appLink);
+  const [entry] = requests.values();
+  assert.equal(entry.back, '/gtb-login/return');
+  assert.equal((await fetch(`${origin}/gtb-login/return`)).headers.get('set-cookie'), null);
+  Object.assign(entry, { state: 'RETURN', result: { person: ANNA } });
+  assert.deepEqual(await (await login.post('state')).json(), { state: 'RETURN' });
+  const other = await begin(config);
+  await other.post('qr');
+  assert.equal((await send('return', other.cookie, { code: CODE })).status, 410);
+  assert.equal((await send('return', undefined, { code: CODE })).status, 410);
+  assert.equal((await send('return', login.cookie, { code: 'x'.repeat(43) })).status, 410);
+  assert.equal((await send('return', login.cookie, { code: 'short' })).status, 400);
+  assert.equal(entry.state, 'RETURN');
+  const answers = await Promise.all([send('return', login.cookie, { code: CODE }), login.post('state')]);
+  const [{ state, location }, first] = await Promise.all(answers.map((response) => response.json()));
+  assert.equal(state, 'APPROVED');
+  // The first tab never gets it, whichever request is faster.
+  assert.equal(first.location, undefined);
+  assert.equal((await oidc.authorizationCodeGrant(config, new URL(location), login.checks)).claims().sub, ANNA);
+  assert.equal((await send('return', login.cookie, { code: CODE })).status, 410);
+  appLink = 'javascript:alert(1)';
+  assert.equal((await (await other.post('qr')).json()).appLink, undefined);
+});
+
+test('a main user returns to the page for persons', async () => {
+  const cookie = (await send('admin/login')).headers.get('set-cookie').split(';')[0];
+  await send('qr', cookie);
+  const [entry] = requests.values();
+  assert.equal(entry.back, '/gtb-login/admin');
+  Object.assign(entry, { state: 'RETURN', result: { person: ANNA } });
+  const response = await send('return', cookie, { code: CODE });
+  assert.equal((await response.json()).state, 'ADMIN');
+  assert.match(response.headers.get('set-cookie'), /^__Secure-gtb-admin=/);
 });
 
 test('a second page query for the same approval gives no second code', async () => {

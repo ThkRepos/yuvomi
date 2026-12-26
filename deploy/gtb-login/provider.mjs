@@ -120,14 +120,36 @@ export function createProvider({ issuer, clientId, clientSecret, redirectUri, gt
     login.uuid = null;
     // Without an answer the old request runs out at GTB within minutes.
     if (previous) await gtb.cancel(previous).catch(() => undefined);
-    const { request, qrPng } = await gtb.open();
+    const { request, qrPng, appLink } = await gtb.open(`${base}/${login.admin ? 'admin' : 'return'}`);
     login.request = request;
-    json(res, 200, { state: 'OPEN', qrPng });
+    json(res, 200, { state: 'OPEN', qrPng, appLink });
+  }
+
+  /** The app has opened this page after an approval on the same phone. Its code counts only with the cookie of the browser that began. */
+  async function comeBack(req, res) {
+    const { id, login } = loginOf(req);
+    let code;
+    try { ({ code } = JSON.parse(await body(req))); } catch { return json(res, 400, {}); }
+    if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(code)) return json(res, 400, {});
+    if (!login?.request) return json(res, 410, {});
+    login.returning = true;
+    try {
+      if (!await gtb.takeReturn(login.request, code)) return json(res, 410, {});
+      await advance(res, id, login);
+    } finally {
+      login.returning = false;
+    }
   }
 
   async function state(req, res) {
     const { id, login } = loginOf(req);
     if (!login?.request && !login?.uuid) return json(res, 410, {});
+    // The first tab must not take the result away from the tab that the app has opened.
+    if (login.returning) return json(res, 200, { state: 'RETURN' });
+    await advance(res, id, login);
+  }
+
+  async function advance(res, id, login) {
     if (!login.uuid) {
       const { request } = login;
       const current = await gtb.status(request);
@@ -252,6 +274,8 @@ export function createProvider({ issuer, clientId, clientSecret, redirectUri, gt
     'GET /authorize': authorize,
     'POST /qr': qr,
     'POST /state': state,
+    'GET /return': (req, res) => html(res, page),
+    'POST /return': comeBack,
     'POST /token': token,
     'GET /userinfo': userinfo,
     'GET /admin': (req, res) => html(res, adminPage),
