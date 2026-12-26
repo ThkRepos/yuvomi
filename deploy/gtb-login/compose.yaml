@@ -43,8 +43,9 @@ services:
       - ./persons.mjs:/app/persons.mjs:ro
       - ./provider.mjs:/app/provider.mjs:ro
       - ./server.mjs:/app/server.mjs:ro
-      # The directory, not the files: an editor replaces persons.txt, and a file mount would keep the old one.
       - ./gtb:/gtb:ro
+      # The only place the service writes to.
+      - ./people:/people
     environment:
       OIDC_ISSUER: ${OIDC_ISSUER}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
@@ -53,6 +54,8 @@ services:
       GTB_ORIGIN: https://${GTB_HOST}
       GTB_SEAL_ID: ${GTB_SEAL_ID}
       GTB_SEAL_KEY_FILE: /gtb/seal-key.pem
+      GTB_PEOPLE_FILE: /people/people.json
+      # Only read while people.json does not exist yet.
       GTB_PERSONS_FILE: /gtb/persons.txt
     extra_hosts: *hosts
     healthcheck:

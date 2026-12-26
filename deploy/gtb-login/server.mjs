@@ -4,11 +4,12 @@
  *   node server.mjs                  starts the service
  *   node server.mjs key <file>       creates the key of the seal and prints its public part
  *   node server.mjs prove <file> <check text>   prints the key proof for the seal register
+ *   node server.mjs admin <code> [<name>]       makes a person a main user, who lets in the others
  */
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { Gtb, SEAL_ID, proveKey } from './gtb.mjs';
-import { personsFile } from './persons.mjs';
+import { People } from './persons.mjs';
 import { createProvider } from './provider.mjs';
 
 function required(name) {
@@ -24,6 +25,8 @@ function httpsUrl(name) {
   return { value, url };
 }
 
+const people = () => new People({ file: required('GTB_PEOPLE_FILE'), oldFile: process.env.GTB_PERSONS_FILE?.trim() });
+
 function serve() {
   const issuer = httpsUrl('OIDC_ISSUER');
   const redirect = httpsUrl('OIDC_REDIRECT_URI');
@@ -38,14 +41,14 @@ function serve() {
   const server = createProvider({
     issuer: issuer.value, clientId: required('OIDC_CLIENT_ID'), clientSecret, redirectUri: redirect.value,
     gtb: new Gtb({ origin: gtb.value, sealId, privateKey: readFileSync(required('GTB_SEAL_KEY_FILE'), 'utf8') }),
-    person: personsFile(required('GTB_PERSONS_FILE')),
+    people: people(),
   });
   const port = Number(process.env.PORT || 3001);
   server.listen(port, () => console.info(`GTB sign-in listens on port ${port}`));
   for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { server.close(); server.closeAllConnections(); });
 }
 
-const [command, file, challenge] = process.argv.slice(2);
+const [command, file, challenge, ...more] = process.argv.slice(2);
 if (command === undefined) {
   serve();
 } else if (command === 'key' && file) {
@@ -55,7 +58,9 @@ if (command === undefined) {
   console.log(createPublicKey(createPrivateKey(readFileSync(file))).export({ type: 'spki', format: 'pem' }));
 } else if (command === 'prove' && file && challenge) {
   console.log(proveKey(readFileSync(file, 'utf8'), challenge));
+} else if (command === 'admin' && file) {
+  console.log(`Main user: ${people().appoint(file, [challenge, ...more].join(' '))}`);
 } else {
-  console.error('Usage: node server.mjs [key <file> | prove <file> <check text>]');
+  console.error('Usage: node server.mjs [key <file> | prove <file> <check text> | admin <code> [<name>]]');
   process.exitCode = 1;
 }
