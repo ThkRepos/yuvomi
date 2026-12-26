@@ -35,7 +35,7 @@ werkzeug prove /gtb/seal-key.pem '<Prüftext>'
 
 Das Ergebnis ist `keyProof` für `seal-approve`. Danach die Siegel-ID als `GTB_SEAL_ID` eintragen.
 
-**3. Reverse Proxy.** Ein Proxy-Host für `plan.kirschner.li` mit Zertifikat und **Force SSL**, Ziel `http`, `LISTEN_ADDRESS`, Port 3000. Websockets sind nicht nötig. Dazu unter **Custom Locations** der Pfad `/gtb-login/` mit Ziel `http`, `LISTEN_ADDRESS`, Port 3001. Der Pfad muss unverändert ankommen, also kein Schrägstrich oder Pfad hinter dem Port. Die Ports 3000 und 3001 darf nur der Proxy erreichen.
+**3. Reverse Proxy.** Zuerst mit `ss -ltn` prüfen, dass beide Ports auf dem Docker-Host frei sind. Sonst veröffentlicht der Proxy den Dienst, der dort schon läuft. Andere Ports stehen in `.env`. Ein Proxy-Host für `plan.kirschner.li` mit Zertifikat und **Force SSL**, Ziel `http`, `LISTEN_ADDRESS`, Port 3010. Websockets sind nicht nötig. Dazu unter **Custom Locations** der Pfad `/gtb-login/` mit Ziel `http`, `LISTEN_ADDRESS`, Port 3001. Der Pfad muss unverändert ankommen, also kein Schrägstrich oder Pfad hinter dem Port. Die Ports 3010 und 3001 darf nur der Proxy erreichen.
 
 **4. Start und erstes Konto.** Sofort nach dem Start selbst einrichten, denn wer zuerst kommt, legt das Administratorkonto an.
 

@@ -5,7 +5,7 @@ services:
     image: ghcr.io/ulsklyc/yuvomi:${YUVOMI_VERSION:?Set the version in .env}
     restart: unless-stopped
     ports:
-      - "${LISTEN_ADDRESS:?Set the address the proxy reaches}:3000:3000"
+      - "${LISTEN_ADDRESS:?Set the address the proxy reaches}:${YUVOMI_PORT:-3010}:3000"
     volumes:
       - ./data:/data
       - ./backups:/backups
@@ -36,7 +36,7 @@ services:
     working_dir: /app
     command: ["node", "server.mjs"]
     ports:
-      - "${LISTEN_ADDRESS}:3001:3001"
+      - "${LISTEN_ADDRESS}:${GTB_LOGIN_PORT:-3001}:3001"
     volumes:
       - ./gtb.mjs:/app/gtb.mjs:ro
       - ./page.mjs:/app/page.mjs:ro
