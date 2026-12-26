@@ -1,0 +1,61 @@
+name: yuvomi
+
+services:
+  yuvomi:
+    image: ghcr.io/ulsklyc/yuvomi:${YUVOMI_VERSION:?Set the version in .env}
+    restart: unless-stopped
+    ports:
+      - "${LISTEN_ADDRESS:?Set the address the proxy reaches}:${YUVOMI_PORT:-3010}:3000"
+    volumes:
+      - ./data:/data
+      - ./backups:/backups
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      DB_PATH: /data/yuvomi.db
+      SESSION_SECURE: "true"
+      AUTH_ALLOW_PASSWORD_LOGIN: "false"
+    extra_hosts: &hosts
+      # Both names lead to the reverse proxy, also from inside the network.
+      - "${PUBLIC_HOST:?Set the host name of Yuvomi}:${PROXY_ADDRESS:?Set the address of the reverse proxy with the certificate}"
+      - "${GTB_HOST:?Set the host name of GTB}:${GTB_ADDRESS:?Set the address of GTB}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+
+  gtb-login:
+    image: node:24-slim
+    restart: unless-stopped
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    working_dir: /app
+    command: ["node", "server.mjs"]
+    ports:
+      - "${LISTEN_ADDRESS}:${GTB_LOGIN_PORT:-3001}:3001"
+    volumes:
+      - ./gtb.mjs:/app/gtb.mjs:ro
+      - ./page.mjs:/app/page.mjs:ro
+      - ./persons.mjs:/app/persons.mjs:ro
+      - ./provider.mjs:/app/provider.mjs:ro
+      - ./server.mjs:/app/server.mjs:ro
+      # The directory, not the files: an editor replaces persons.txt, and a file mount would keep the old one.
+      - ./gtb:/gtb:ro
+    environment:
+      OIDC_ISSUER: ${OIDC_ISSUER}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI}
+      GTB_ORIGIN: https://${GTB_HOST}
+      GTB_SEAL_ID: ${GTB_SEAL_ID}
+      GTB_SEAL_KEY_FILE: /gtb/seal-key.pem
+      GTB_PERSONS_FILE: /gtb/persons.txt
+    extra_hosts: *hosts
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3001' + new URL(process.env.OIDC_ISSUER).pathname + '/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
